@@ -1,0 +1,15 @@
+{
+	"name": "satisfactory-collab-node",
+	"private": true,
+	"type": "module",
+	"description": "Node.js runtime for the Satisfactory Architect collaboration server (upstream/server), for the Plesk Node.js Toolkit",
+	"scripts": {
+		"build": "node build.mjs"
+	},
+	"devDependencies": {
+		"esbuild": "^0.25.0",
+		"ws": "^8.18.0",
+		"@types/ws": "^8.5.12",
+		"@types/node": "^24.0.0"
+	}
+}
