@@ -150,7 +150,8 @@ class RoomMetaStore {
 		if (this.cache.has(roomId)) return this.cache.get(roomId)!;
 		const row = this.db.prepare("SELECT * FROM room_meta WHERE room_id = ?").get(roomId) as Record<string, unknown> | undefined;
 		const meta = row ? { ...(row as unknown as RoomMeta), kicked: JSON.parse(String(row.kicked)) as number[] } : null;
-		this.cache.set(roomId, meta);
+		// unknown ids are not cached (anyone can ask for made-up ids)
+		if (meta) this.cache.set(roomId, meta);
 		return meta;
 	}
 
@@ -212,6 +213,69 @@ class NodeSqliteAdapter implements DatabaseAdapter {
 const zstdCompress = promisify(zlib.zstdCompress);
 const zstdDecompress = promisify(zlib.zstdDecompress);
 
+// ------------------------------------------------------------------ input limits (security)
+/** largest WebSocket frame and largest message after decompression */
+const MAX_PAYLOAD_BYTES = 8 * 1024 * 1024;
+const MAX_MESSAGE_BYTES = 24 * 1024 * 1024;
+/** messages a client may have waiting; more = flooding */
+const MAX_PENDING_MESSAGES = 64;
+const MAX_CONNECTIONS_PER_USER = 6;
+const IDLE_WITHOUT_ROOM_MS = 10 * 60 * 1000;
+/** new rooms per account and day */
+const MAX_ROOMS_CREATED_PER_DAY = 30;
+
+const connectionsPerUser = new Map<number, number>();
+const roomsCreated = new Map<number, { day: number; count: number }>();
+
+const KNOWN_TYPES = new Set(["create_room", "join_room", "command_batch", "heartbeat", "keep_alive", "upload_state", "get_room_info"]);
+/** names that reach JavaScript's object prototype when used as a property name */
+const FORBIDDEN = new Set(["__proto__", "constructor", "prototype"]);
+const ROOM_ID = /^[a-f0-9]{32}$/;
+
+/**
+ * Why a client message must not be passed on, or null. The upstream server applies diffs with plain property access, so
+ * ids, paths and keys like "__proto__" would change Object.prototype for the whole process.
+ */
+function unsafeMessage(msg: unknown): string | null {
+	const m = msg as { type?: unknown; roomId?: unknown };
+	if (typeof m?.type !== "string" || !KNOWN_TYPES.has(m.type)) return "unknown type";
+	if ((m.type === "join_room" || m.type === "get_room_info") && (typeof m.roomId !== "string" || !ROOM_ID.test(m.roomId))) return "bad room id";
+	const stack: unknown[] = [msg];
+	let seen = 0;
+	while (stack.length > 0) {
+		const v = stack.pop();
+		if (++seen > 2_000_000) return "too large";
+		if (Array.isArray(v)) {
+			for (const x of v) if (x !== null && typeof x === "object") stack.push(x);
+			continue;
+		}
+		if (v === null || typeof v !== "object") continue;
+		for (const key of Object.keys(v)) {
+			if (key === "__proto__") return "forbidden key";
+			const value = (v as Record<string, unknown>)[key];
+			if (typeof value === "string") {
+				if ((key === "objectId" || key === "pageId" || key === "key" || key === "id") && FORBIDDEN.has(value)) return "forbidden id";
+				if (key === "path" && value.split(".").some((part) => FORBIDDEN.has(part))) return "forbidden path";
+			} else if (value !== null && typeof value === "object") {
+				stack.push(value);
+			}
+		}
+	}
+	return null;
+}
+
+/** at most MAX_ROOMS_CREATED_PER_DAY new rooms per account and day */
+function createRateDenial(user: TokenPayload): string | null {
+	const day = Math.floor(Date.now() / 86_400_000);
+	const entry = roomsCreated.get(user.u);
+	const count = entry && entry.day === day ? entry.count : 0;
+	if (count >= MAX_ROOMS_CREATED_PER_DAY) {
+		return user.l === "en" ? "You have created too many sessions today. Please try again tomorrow." : "Du hast heute schon zu viele Sitzungen erstellt. Bitte versuche es morgen wieder.";
+	}
+	roomsCreated.set(user.u, { day, count: count + 1 });
+	return null;
+}
+
 class NodeZstdProvider implements CompressionProvider {
 	getMethod(): CompressionMethod {
 		return "zstd";
@@ -222,7 +286,8 @@ class NodeZstdProvider implements CompressionProvider {
 	}
 
 	async decompress(compressed: Uint8Array): Promise<Uint8Array> {
-		return new Uint8Array(await zstdDecompress(compressed));
+		// a small frame must not unpack into hundreds of MB ("zstd bomb")
+		return new Uint8Array(await zstdDecompress(compressed, { maxOutputLength: MAX_MESSAGE_BYTES }));
 	}
 }
 
@@ -236,6 +301,8 @@ class NodeWebSocketAdapter implements WebSocketAdapter {
 	private sendQueue: Promise<void> = Promise.resolve();
 	/** incoming messages are handled one after another (decompression is async and would reorder them) */
 	public incoming: Promise<void> = Promise.resolve();
+	/** messages waiting in `incoming` (a client that floods is disconnected) */
+	public pending = 0;
 
 	constructor(
 		private ws: WebSocket,
@@ -636,7 +703,7 @@ function start() {
 	// the client offers ["satisfactory", "auth.<token>"]; we answer with "satisfactory" (the token is never echoed)
 	const wss = new WebSocketServer({
 		noServer: true,
-		maxPayload: 16 * 1024 * 1024,
+		maxPayload: MAX_PAYLOAD_BYTES,
 		handleProtocols: (protocols) => (protocols.has("satisfactory") ? "satisfactory" : false),
 	});
 
@@ -662,7 +729,8 @@ function start() {
 	function logPageCommands(adapter: NodeWebSocketAdapter, commands: Command[]) {
 		const counts = new Map<string, number>();
 		for (const c of commands) {
-			if (c.type.startsWith("page.") && c.type !== "page.modify") counts.set(c.type, (counts.get(c.type) ?? 0) + 1);
+			const type = String(c.type).slice(0, 40);
+			if (type.startsWith("page.") && type !== "page.modify") counts.set(type, (counts.get(type) ?? 0) + 1);
 		}
 		if (counts.size === 0) return;
 		const roomId = internals.socketIdToRoomId.get(adapter.socketId);
@@ -671,6 +739,17 @@ function start() {
 	}
 
 	function onConnection(ws: WebSocket, user: TokenPayload) {
+		// a few connections per account are enough (several tabs); more only tie up the server
+		const open = (connectionsPerUser.get(user.u) ?? 0) + 1;
+		if (open > MAX_CONNECTIONS_PER_USER) {
+			ws.close(1008, "Too many connections");
+			return;
+		}
+		connectionsPerUser.set(user.u, open);
+		// a connection that never joins a room is closed after a while
+		const idleTimer = setTimeout(() => {
+			if (!internals.socketIdToRoomId.has(adapter.socketId)) ws.close(1000, "Idle");
+		}, IDLE_WITHOUT_ROOM_MS);
 		const adapter = new NodeWebSocketAdapter(ws, compression, user);
 		adapters.set(adapter.socketId, adapter);
 		console.log(`Client connected: ${user.n} (#${user.u})`);
@@ -682,7 +761,12 @@ function start() {
 		}
 
 		ws.on("message", (data: RawData, isBinary: boolean) => {
-			adapter.incoming = adapter.incoming.then(() => handleIncoming(data, isBinary));
+			if (adapter.pending >= MAX_PENDING_MESSAGES) {
+				ws.close(1008, "Too many messages");
+				return;
+			}
+			adapter.pending++;
+			adapter.incoming = adapter.incoming.then(() => handleIncoming(data, isBinary)).finally(() => adapter.pending--);
 		});
 
 		async function handleIncoming(data: RawData, isBinary: boolean): Promise<void> {
@@ -696,7 +780,19 @@ function start() {
 						handleChat(adapter, msg as { type: string; text?: unknown });
 						return;
 					}
+					const problem = unsafeMessage(msg);
+					if (problem) {
+						console.warn(`Message from ${user.n} (#${user.u}) dropped: ${problem}`);
+						return;
+					}
 					const clientMsg = msg as ClientMessage;
+					if (clientMsg.type === "create_room") {
+						const denial = createRateDenial(user);
+						if (denial) {
+							adapter.sendMessage({ type: "error", code: ErrorCode.ROOM_FULL, message: denial });
+							return;
+						}
+					}
 					if (clientMsg.type === "create_room" || clientMsg.type === "join_room") {
 						const denial = roomLimitDenial(adapter, clientMsg);
 						if (denial) {
@@ -717,6 +813,10 @@ function start() {
 		}
 
 		ws.on("close", async () => {
+			clearTimeout(idleTimer);
+			const left = (connectionsPerUser.get(user.u) ?? 1) - 1;
+			if (left > 0) connectionsPerUser.set(user.u, left);
+			else connectionsPerUser.delete(user.u);
 			console.log(`Client disconnected: ${user.n}`);
 			adapters.delete(adapter.socketId);
 			chatRate.delete(adapter.socketId);

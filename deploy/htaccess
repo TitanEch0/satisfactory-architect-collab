@@ -1,5 +1,7 @@
 # Everything on the collaboration domain goes to the local Node.js collaboration server (see ../keepalive.sh).
 RewriteEngine On
+# the internal API is only for the site on the same server (it calls 127.0.0.1 directly)
+RewriteRule ^internal(/|$) - [F,L]
 RewriteCond %{HTTP:Upgrade} =websocket [NC]
 RewriteRule ^(.*)$ ws://127.0.0.1:38471/$1 [P,L]
 RewriteRule ^(.*)$ http://127.0.0.1:38471/$1 [P,L]
