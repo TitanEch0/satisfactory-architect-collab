@@ -160,6 +160,14 @@ class RoomMetaStore {
 		this.cache.delete(roomId);
 	}
 
+	/** rooms created per week since start (unix seconds), for the site's admin statistics */
+	createdPerWeek(start: number, weeks: number): number[] {
+		const out = new Array(weeks).fill(0);
+		const rows = this.db.prepare("SELECT (created_at - ?) / 604800 AS w, COUNT(*) AS n FROM room_meta WHERE created_at >= ? GROUP BY w").all(start, start) as { w: number; n: number }[];
+		for (const r of rows) if (r.w >= 0 && r.w < weeks) out[r.w] = r.n;
+		return out;
+	}
+
 	update(roomId: string, fields: Partial<Pick<RoomMeta, "factory_id" | "factory_title" | "kicked" | "closed_at">>) {
 		const meta = this.get(roomId);
 		if (!meta) return;
@@ -530,6 +538,14 @@ function start() {
 				};
 			});
 			return sendJson(res, 200, { rooms });
+		}
+		if (url.pathname === "/internal/stats" && req.method === "POST") {
+			readBody(req).then((body) => {
+				const start = Number(body.start) || 0;
+				const weeks = Math.min(52, Math.max(1, Number(body.weeks) || 12));
+				sendJson(res, 200, { rooms: roomMeta.createdPerWeek(start, weeks), active: internals.rooms.size, connections: adapters.size });
+			});
+			return;
 		}
 		if (url.pathname === "/internal/rooms/members" && req.method === "POST") {
 			readBody(req).then((body) => {
