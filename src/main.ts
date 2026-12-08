@@ -12,8 +12,9 @@
  * Runs as a plain process behind Apache (mod_proxy_wstunnel, see deploy/htaccess), kept alive by deploy/keepalive.sh.
  */
 import http from "node:http";
-import { createHmac, timingSafeEqual } from "node:crypto";
-import { statSync } from "node:fs";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { mkdirSync, statSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
@@ -93,11 +94,84 @@ const MESSAGES = {
 		de: "Du hast schon {n} gemeinsame Sitzung(en) offen. Schließe eine, bevor du eine neue startest.",
 		en: "You already have {n} shared session(s) open. Close one before you start a new one.",
 	},
+	kicked: {
+		de: "Du wurdest von {name} aus dieser Sitzung entfernt.",
+		en: "{name} removed you from this session.",
+	},
+	kicked_join: {
+		de: "Du wurdest aus dieser Sitzung entfernt und kannst ihr nicht erneut beitreten.",
+		en: "You were removed from this session and cannot join it again.",
+	},
+	closed: {
+		de: "Diese Sitzung wurde von der Moderation beendet.",
+		en: "This session was ended by the moderators.",
+	},
 } as const;
 
-function text(user: TokenPayload, key: keyof typeof MESSAGES, n: number): string {
-	return MESSAGES[key][user.l === "en" ? "en" : "de"].replace("{n}", String(n));
+function text(user: TokenPayload, key: keyof typeof MESSAGES, n: number | string = ""): string {
+	return MESSAGES[key][user.l === "en" ? "en" : "de"].replace("{n}", String(n)).replace("{name}", String(n));
 }
+
+// ------------------------------------------------------------------ room metadata (owner, linked factory, removed users)
+
+interface RoomMeta {
+	room_id: string;
+	owner_id: number;
+	owner_name: string;
+	factory_id: string | null;
+	factory_title: string | null;
+	kicked: number[];
+	closed_at: number | null;
+	created_at: number;
+}
+
+/** Own small database next to upstream's: who created a room, which factory it belongs to, who was removed. */
+class RoomMetaStore {
+	private db: DatabaseSync;
+	private cache = new Map<string, RoomMeta | null>();
+
+	constructor(path: string) {
+		mkdirSync(dirname(path), { recursive: true });
+		this.db = new DatabaseSync(path);
+		this.db.exec(`PRAGMA journal_mode = WAL;
+			CREATE TABLE IF NOT EXISTS room_meta (
+				room_id TEXT PRIMARY KEY,
+				owner_id INTEGER NOT NULL,
+				owner_name TEXT NOT NULL,
+				factory_id TEXT,
+				factory_title TEXT,
+				kicked TEXT NOT NULL DEFAULT '[]',
+				closed_at INTEGER,
+				created_at INTEGER NOT NULL
+			);`);
+	}
+
+	get(roomId: string): RoomMeta | null {
+		if (this.cache.has(roomId)) return this.cache.get(roomId)!;
+		const row = this.db.prepare("SELECT * FROM room_meta WHERE room_id = ?").get(roomId) as Record<string, unknown> | undefined;
+		const meta = row ? { ...(row as unknown as RoomMeta), kicked: JSON.parse(String(row.kicked)) as number[] } : null;
+		this.cache.set(roomId, meta);
+		return meta;
+	}
+
+	create(roomId: string, owner: TokenPayload) {
+		this.db.prepare("INSERT OR REPLACE INTO room_meta (room_id, owner_id, owner_name, created_at) VALUES (?, ?, ?, ?)")
+			.run(roomId, owner.u, owner.n, Math.floor(Date.now() / 1000));
+		this.cache.delete(roomId);
+	}
+
+	update(roomId: string, fields: Partial<Pick<RoomMeta, "factory_id" | "factory_title" | "kicked" | "closed_at">>) {
+		const meta = this.get(roomId);
+		if (!meta) return;
+		const next = { ...meta, ...fields };
+		this.db.prepare("UPDATE room_meta SET factory_id = ?, factory_title = ?, kicked = ?, closed_at = ? WHERE room_id = ?")
+			.run(next.factory_id, next.factory_title, JSON.stringify(next.kicked), next.closed_at, roomId);
+		this.cache.set(roomId, next);
+	}
+}
+
+/** handle for a room in the admin API: the room id itself is the invite secret and is not shown there */
+const roomKey = (roomId: string) => createHash("sha256").update(roomId).digest("hex").slice(0, 16);
 
 // ------------------------------------------------------------------ adapters
 
@@ -180,6 +254,12 @@ class NodeWebSocketAdapter implements WebSocketAdapter {
 		this.ws.close();
 	}
 
+	/** sends a last message, then closes the connection (removed / session ended) */
+	kick(message: ServerMessage): void {
+		this.sendMessage(message);
+		this.sendQueue.then(() => setTimeout(() => this.ws.close(4003, "removed"), 300));
+	}
+
 	get readyState(): WebSocketReadyState {
 		return this.ws.readyState as WebSocketReadyState;
 	}
@@ -233,16 +313,24 @@ function start() {
 		rooms: Map<string, { config: { maxClients: number } }>;
 		socketIdToRoomId: Map<string, string>;
 	};
-	const roomCreator = new Map<string, number>(); // room id -> user id of the creator (active rooms only)
+	const roomMeta = new RoomMetaStore(join(dirname(DATABASE_PATH), "room-meta.sqlite"));
+	const adapters = new Map<string, NodeWebSocketAdapter>(); // socket id -> connection
+
+	/** connections that are in the given room */
+	function roomAdapters(roomId: string): NodeWebSocketAdapter[] {
+		const out: NodeWebSocketAdapter[] = [];
+		for (const [socketId, rid] of internals.socketIdToRoomId) {
+			const a = adapters.get(socketId);
+			if (rid === roomId && a) out.push(a);
+		}
+		return out;
+	}
 
 	function applyLimits() {
 		config.maxClientsPerRoom = limits.maxClients;
 		config.maxRoomsPerServer = limits.maxRooms;
 		for (const room of internals.rooms.values()) {
 			room.config.maxClients = limits.maxClients; // applies to the next join; nobody is removed
-		}
-		for (const roomId of roomCreator.keys()) {
-			if (!internals.rooms.has(roomId)) roomCreator.delete(roomId);
 		}
 	}
 
@@ -278,18 +366,169 @@ function start() {
 		}
 		if (msg.type === "create_room") {
 			let own = 0;
-			for (const [roomId, userId] of roomCreator) {
-				if (userId === adapter.user.u && internals.rooms.has(roomId)) own++;
+			for (const roomId of internals.rooms.keys()) {
+				if (roomMeta.get(roomId)?.owner_id === adapter.user.u) own++;
 			}
 			if (own >= limits.maxRoomsPerUser) return text(adapter.user, "user_rooms", limits.maxRoomsPerUser);
+		}
+		if (msg.type === "join_room") {
+			const meta = roomMeta.get(msg.roomId);
+			if (meta?.closed_at) return text(adapter.user, "closed");
+			if (meta?.kicked.includes(adapter.user.u)) return text(adapter.user, "kicked_join");
 		}
 		return null;
 	}
 
+	// ------------------------------------------------------------------ HTTP API
+	//   /api/rooms/<id>          (participants of the room you are in; token as "Authorization: Bearer")
+	//   /api/rooms/<id>/kick     (room owner removes someone)
+	//   /api/rooms/<id>/factory  (room owner links the room to one of their factories)
+	//   /internal/rooms          (site admin panel; header X-Internal-Auth = HMAC("internal-api", COLLAB_SECRET))
+
+	const INTERNAL_AUTH = Buffer.from(createHmac("sha256", SECRET).update("internal-api").digest("hex"));
+
+	function sendJson(res: http.ServerResponse, status: number, data: unknown, cors?: string) {
+		const headers: Record<string, string> = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
+		if (cors) {
+			headers["access-control-allow-origin"] = cors;
+			headers["vary"] = "Origin";
+		}
+		res.writeHead(status, headers);
+		res.end(JSON.stringify(data));
+	}
+
+	function readBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
+		return new Promise((resolve) => {
+			let raw = "";
+			req.on("data", (c) => {
+				raw += c;
+				if (raw.length > 10_000) req.destroy();
+			});
+			req.on("end", () => {
+				try {
+					const v = JSON.parse(raw || "{}");
+					resolve(v && typeof v === "object" ? v : {});
+				} catch {
+					resolve({});
+				}
+			});
+		});
+	}
+
+	function roomInfo(roomId: string, viewer: TokenPayload) {
+		const meta = roomMeta.get(roomId);
+		const people = new Map<number, { u: number; n: string; connections: number }>();
+		for (const a of roomAdapters(roomId)) {
+			const p = people.get(a.user.u) ?? { u: a.user.u, n: a.user.n, connections: 0 };
+			p.connections++;
+			people.set(a.user.u, p);
+		}
+		return {
+			max_clients: limits.maxClients,
+			connections: roomAdapters(roomId).length,
+			owner: meta ? { u: meta.owner_id, n: meta.owner_name } : null,
+			is_owner: meta?.owner_id === viewer.u,
+			factory: meta?.factory_id ? { id: meta.factory_id, title: meta.factory_title } : null,
+			participants: [...people.values()].map((p) => ({ ...p, is_owner: p.u === meta?.owner_id, is_me: p.u === viewer.u })),
+		};
+	}
+
+	async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, url: URL) {
+		const origin = String(req.headers.origin ?? "");
+		const cors = ALLOWED_ORIGINS.includes(origin) ? origin : undefined;
+		if (req.method === "OPTIONS") {
+			res.writeHead(cors ? 204 : 403, cors ? {
+				"access-control-allow-origin": cors,
+				"access-control-allow-methods": "GET, POST, PUT",
+				"access-control-allow-headers": "authorization, content-type",
+				"access-control-max-age": "600",
+				"vary": "Origin",
+			} : {});
+			res.end();
+			return;
+		}
+		const auth = String(req.headers.authorization ?? "");
+		const user = verifyToken(auth.startsWith("Bearer ") ? auth.slice(7) : null);
+		if (!user) return sendJson(res, 401, { error: "unauthorized" }, cors);
+		const m = url.pathname.match(/^\/api\/rooms\/([A-Za-z0-9_-]{4,64})(?:\/(kick|factory))?$/);
+		if (!m) return sendJson(res, 404, { error: "not found" }, cors);
+		const [, roomId, action] = m;
+		// only people who are in the room see or change anything (the room id alone is not enough)
+		if (!roomAdapters(roomId).some((a) => a.user.u === user.u)) return sendJson(res, 403, { error: "not in room" }, cors);
+		const meta = roomMeta.get(roomId);
+		if (!action && req.method === "GET") return sendJson(res, 200, roomInfo(roomId, user), cors);
+		if (!meta || meta.owner_id !== user.u) return sendJson(res, 403, { error: "owner only" }, cors);
+		const body = await readBody(req);
+		if (action === "kick" && req.method === "POST") {
+			const target = Number(body.u);
+			if (!Number.isInteger(target) || target === user.u) return sendJson(res, 422, { error: "invalid user" }, cors);
+			roomMeta.update(roomId, { kicked: [...new Set([...meta.kicked, target])] });
+			for (const a of roomAdapters(roomId)) {
+				if (a.user.u === target) a.kick({ type: "error", code: ErrorCode.ROOM_FULL, message: text(a.user, "kicked", user.n) });
+			}
+			console.log(`${user.n} removed user #${target} from a room`);
+			return sendJson(res, 200, roomInfo(roomId, user), cors);
+		}
+		if (action === "factory" && req.method === "PUT") {
+			const id = body.id === null ? null : String(body.id ?? "");
+			const title = String(body.title ?? "").slice(0, 100);
+			if (id !== null && !/^[A-Za-z0-9]{10}$/.test(id)) return sendJson(res, 422, { error: "invalid factory" }, cors);
+			roomMeta.update(roomId, { factory_id: id, factory_title: id ? title : null });
+			return sendJson(res, 200, roomInfo(roomId, user), cors);
+		}
+		return sendJson(res, 405, { error: "method not allowed" }, cors);
+	}
+
+	function handleInternal(req: http.IncomingMessage, res: http.ServerResponse, url: URL) {
+		const given = Buffer.from(String(req.headers["x-internal-auth"] ?? ""));
+		if (given.length !== INTERNAL_AUTH.length || !timingSafeEqual(given, INTERNAL_AUTH)) {
+			return sendJson(res, 401, { error: "unauthorized" });
+		}
+		if (url.pathname === "/internal/rooms" && req.method === "GET") {
+			const rooms = [...internals.rooms.keys()].map((roomId) => {
+				const meta = roomMeta.get(roomId);
+				const people = roomAdapters(roomId);
+				return {
+					key: roomKey(roomId),
+					owner: meta?.owner_name ?? null,
+					factory: meta?.factory_id ? { id: meta.factory_id, title: meta.factory_title } : null,
+					created_at: meta?.created_at ?? null,
+					connections: people.length,
+					participants: [...new Set(people.map((a) => a.user.n))],
+				};
+			});
+			return sendJson(res, 200, { rooms });
+		}
+		const m = url.pathname.match(/^\/internal\/rooms\/([a-f0-9]{16})\/close$/);
+		if (m && req.method === "POST") {
+			const roomId = [...internals.rooms.keys()].find((id) => roomKey(id) === m[1]);
+			if (!roomId) return sendJson(res, 404, { error: "not found" });
+			const meta = roomMeta.get(roomId);
+			if (meta) roomMeta.update(roomId, { closed_at: Math.floor(Date.now() / 1000) });
+			const people = roomAdapters(roomId);
+			for (const a of people) a.kick({ type: "error", code: ErrorCode.ROOM_FULL, message: text(a.user, "closed") });
+			console.log(`Room of ${meta?.owner_name ?? "?"} closed by the admin panel (${people.length} connections)`);
+			return sendJson(res, 200, { ok: true, owner: meta?.owner_name ?? null, disconnected: people.length });
+		}
+		return sendJson(res, 404, { error: "not found" });
+	}
+
 	const httpServer = http.createServer((req, res) => {
-		if (req.url === "/health") {
+		const url = new URL(req.url ?? "/", "http://localhost");
+		if (url.pathname === "/health") {
 			res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
 			res.end(JSON.stringify({ ok: true, uptime: Math.round(process.uptime()) }));
+			return;
+		}
+		if (url.pathname.startsWith("/api/")) {
+			handleApi(req, res, url).catch((e) => {
+				ErrorHandler.handle(e, { source: "http.api" });
+				if (!res.headersSent) sendJson(res, 500, { error: "internal" });
+			});
+			return;
+		}
+		if (url.pathname.startsWith("/internal/")) {
+			handleInternal(req, res, url);
 			return;
 		}
 		res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
@@ -323,6 +562,7 @@ function start() {
 
 	function onConnection(ws: WebSocket, user: TokenPayload) {
 		const adapter = new NodeWebSocketAdapter(ws, compression, user);
+		adapters.set(adapter.socketId, adapter);
 		console.log(`Client connected: ${user.n} (#${user.u})`);
 		try {
 			ws.send(adapter.middleware.sendInit());
@@ -348,7 +588,7 @@ function start() {
 					await server.handleMessage(adapter, clientMsg);
 					if (clientMsg.type === "create_room") {
 						const roomId = internals.socketIdToRoomId.get(adapter.socketId);
-						if (roomId) roomCreator.set(roomId, adapter.user.u);
+						if (roomId) roomMeta.create(roomId, adapter.user);
 					}
 				}
 			} catch (error) {
@@ -358,6 +598,7 @@ function start() {
 
 		ws.on("close", async () => {
 			console.log(`Client disconnected: ${user.n}`);
+			adapters.delete(adapter.socketId);
 			try {
 				await server.handleDisconnection(adapter);
 			} catch (error) {
