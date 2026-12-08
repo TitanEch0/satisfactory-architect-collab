@@ -228,6 +228,8 @@ class NodeZstdProvider implements CompressionProvider {
 
 /** page ids of the room a socket is in (set once the server exists); sent along with every heartbeat */
 let roomPageIds: ((socketId: string) => string[] | null) | null = null;
+/** site user names of the room's clients by upstream user id (u1, u2 …), for cursor labels and "follow" */
+let roomNames: ((socketId: string) => Record<string, string> | null) | null = null;
 
 class NodeWebSocketAdapter implements WebSocketAdapter {
 	public readonly middleware: WebSocketMessageMiddleware;
@@ -256,6 +258,10 @@ class NodeWebSocketAdapter implements WebSocketAdapter {
 		if (message.type === "heartbeat_response" && roomPageIds) {
 			const pages = roomPageIds(this.socketId);
 			if (pages) message = { ...message, sa_pages: pages } as unknown as ServerMessage;
+		}
+		if (message.type === "heartbeat_response" && roomNames) {
+			const names = roomNames(this.socketId);
+			if (names) message = { ...message, sa_names: names } as unknown as ServerMessage;
 		}
 		// promise chain keeps the message order during async compression
 		this.sendQueue = this.sendQueue.then(async () => {
@@ -336,6 +342,21 @@ function start() {
 		const room = roomId ? (internals.rooms.get(roomId) as unknown as { roomState?: { state?: { pages?: { id: string }[] } | null } }) : undefined;
 		const pages = room?.roomState?.state?.pages;
 		return Array.isArray(pages) ? pages.map((p) => p.id) : null;
+	};
+	roomNames = (socketId) => {
+		const roomId = internals.socketIdToRoomId.get(socketId);
+		const room = roomId ? (internals.rooms.get(roomId) as unknown as { clients?: Map<string, { userId?: string }> }) : undefined;
+		if (!room?.clients) return null;
+		const names: Record<string, string> = {};
+		for (const [sid, client] of room.clients) {
+			const user = adapters.get(sid)?.user;
+			try {
+				if (user && client.userId) names[client.userId] = user.n;
+			} catch {
+				// userId not assigned yet
+			}
+		}
+		return names;
 	};
 	const roomMeta = new RoomMetaStore(join(dirname(DATABASE_PATH), "room-meta.sqlite"));
 	const adapters = new Map<string, NodeWebSocketAdapter>(); // socket id -> connection

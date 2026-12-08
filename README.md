@@ -33,7 +33,7 @@ The site and its PHP backend live in the repo **satisfactory-architect-site**.
   the last 100 messages per active room stay in memory only; max 8 messages per 10 s per connection, 500 characters.
 - **Order and sync check** (added): incoming messages of a connection are handled one after another (zstd decompression is async and
   could reorder them). Every `heartbeat_response` carries `sa_pages` (the room's page ids); the site's client compares it with its own
-  list and offers "Neu synchronisieren" when they stay different. Page changes are logged as `Room <key>: <user> sent page.add, …`.
+  list and offers "Neu synchronisieren" when they stay different. Heartbeats also carry `sa_names` (upstream user id → site user name) for cursor labels and "follow". Page changes are logged as `Room <key>: <user> sent page.add, …`.
 - `POST /internal/stats {start, weeks}` – rooms created per week (admin statistics), active rooms and connections.
 - `POST /internal/rooms/members {room_id}` – members, removed users and linked factory title (the site checks invitations with it).
 - The upstream welcome message lists every room id; that is turned off, because here a room id is the invite secret.
