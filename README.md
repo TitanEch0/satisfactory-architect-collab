@@ -83,3 +83,9 @@ git add upstream && git commit
 ```
 
 Use the same upstream commit as the site repo's `upstream/` subtree, so client and server speak the same protocol.
+
+## License / Lizenz
+
+Code written for this project: MIT (`LICENSE`). The original Satisfactory Architect code by Arthur Heitmann in `upstream/`
+is **not** covered by it – he allowed its use and publication, but his repository has no license. Game data and icons
+belong to Coffee Stain Studios. Details: `NOTICE.md`.
