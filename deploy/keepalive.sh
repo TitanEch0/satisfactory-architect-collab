@@ -1,7 +1,8 @@
 #!/bin/sh
-# Keeps the collaboration server running. Plesk scheduled task (subscription example.com), every minute.
+# Keeps the collaboration server running. Plesk scheduled task (subscription of the domain), every minute.
 # The server exits by itself when app/app.mjs changes (deploy); this script then starts the new version.
-ROOT=/var/www/vhosts/example.com/collab.example.com
+# the vhost directory of the collaboration domain = where this script lives
+ROOT="$(cd "$(dirname "$0")" && pwd)"
 NODE=/opt/plesk/node/24/bin/node
 cd "$ROOT" || exit 1
 mkdir -p run logs data

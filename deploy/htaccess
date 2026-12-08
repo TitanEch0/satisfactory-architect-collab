@@ -1,4 +1,4 @@
-# Everything on collab.example.com goes to the local Node.js collaboration server (see ../keepalive.sh).
+# Everything on the collaboration domain goes to the local Node.js collaboration server (see ../keepalive.sh).
 RewriteEngine On
 RewriteCond %{HTTP:Upgrade} =websocket [NC]
 RewriteRule ^(.*)$ ws://127.0.0.1:38471/$1 [P,L]
