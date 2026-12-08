@@ -15,7 +15,12 @@ The site and its PHP backend live in the repo **satisfactory-architect-site**.
 - **Access control** (added):
   - a WebSocket needs a short-lived token from the site's `GET /api/collab/token` (logged-in users only), sent as the subprotocol `auth.<token>`;
   - the Origin must be in `ALLOWED_ORIGINS`;
-  - the token is `base64url(JSON {u, n, exp}) . base64url(HMAC-SHA256(payload, COLLAB_SECRET))`.
+  - the token is `base64url(JSON {u, n, l, exp}) . base64url(HMAC-SHA256(payload, COLLAB_SECRET))`.
+- **Limits** (added; set in the site's admin panel → Einstellungen, permission `settings.manage`):
+  - loaded every 60 s from `LIMITS_URL` (default `<first ALLOWED_ORIGIN>/api/collab/limits`); the last values stay when the site cannot be reached;
+  - people per room (default 4): upstream's `maxClients`, also changed in rooms that are already open (applies to the next join, nobody is removed);
+  - active rooms on the server (default 20) and rooms per user (default 3): checked in `main.ts` before a `create_room`/`join_room` reaches upstream;
+  - refusals are sent as `error` / `ROOM_FULL` in the user's site language (`l` in the token).
 - The upstream welcome message lists every room id; that is turned off, because here a room id is the invite secret.
 - A new `app/app.mjs` is picked up automatically: the server checks its own file every 20 s and exits after a deploy, and `keepalive.sh` starts it again.
 
