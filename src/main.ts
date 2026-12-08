@@ -21,7 +21,7 @@ import { promisify } from "node:util";
 import zlib from "node:zlib";
 import { WebSocketServer, type WebSocket, type RawData } from "ws";
 
-import type { ClientMessage, ServerMessage } from "../upstream/server/shared/messages.ts";
+import type { ClientMessage, Command, ServerMessage } from "../upstream/server/shared/messages.ts";
 import type { ServerConfig, WebSocketAdapter } from "../upstream/server/src/types_server.ts";
 import { WebSocketReadyState } from "../upstream/server/src/types_server.ts";
 import { CollaborationServer } from "../upstream/server/src/CollaborationServer.ts";
@@ -226,9 +226,14 @@ class NodeZstdProvider implements CompressionProvider {
 	}
 }
 
+/** page ids of the room a socket is in (set once the server exists); sent along with every heartbeat */
+let roomPageIds: ((socketId: string) => string[] | null) | null = null;
+
 class NodeWebSocketAdapter implements WebSocketAdapter {
 	public readonly middleware: WebSocketMessageMiddleware;
 	private sendQueue: Promise<void> = Promise.resolve();
+	/** incoming messages are handled one after another (decompression is async and would reorder them) */
+	public incoming: Promise<void> = Promise.resolve();
 
 	constructor(
 		private ws: WebSocket,
@@ -246,6 +251,11 @@ class NodeWebSocketAdapter implements WebSocketAdapter {
 		// upstream's "room full" text names no limit and is English only
 		if (message.type === "error" && message.code === ErrorCode.ROOM_FULL && message.message.startsWith("The room has reached")) {
 			message = { ...message, message: text(this.user, "room_full", limits.maxClients) };
+		}
+		// the client compares this with its own page list and offers a resync when they stay different
+		if (message.type === "heartbeat_response" && roomPageIds) {
+			const pages = roomPageIds(this.socketId);
+			if (pages) message = { ...message, sa_pages: pages } as unknown as ServerMessage;
 		}
 		// promise chain keeps the message order during async compression
 		this.sendQueue = this.sendQueue.then(async () => {
@@ -320,6 +330,12 @@ function start() {
 	const internals = server as unknown as {
 		rooms: Map<string, { config: { maxClients: number } }>;
 		socketIdToRoomId: Map<string, string>;
+	};
+	roomPageIds = (socketId) => {
+		const roomId = internals.socketIdToRoomId.get(socketId);
+		const room = roomId ? (internals.rooms.get(roomId) as unknown as { roomState?: { state?: { pages?: { id: string }[] } | null } }) : undefined;
+		const pages = room?.roomState?.state?.pages;
+		return Array.isArray(pages) ? pages.map((p) => p.id) : null;
 	};
 	const roomMeta = new RoomMetaStore(join(dirname(DATABASE_PATH), "room-meta.sqlite"));
 	const adapters = new Map<string, NodeWebSocketAdapter>(); // socket id -> connection
@@ -621,6 +637,18 @@ function start() {
 		wss.handleUpgrade(req, socket, head, (ws) => onConnection(ws, user));
 	});
 
+	/** page-level changes in the log (no content), to follow up on sync problems */
+	function logPageCommands(adapter: NodeWebSocketAdapter, commands: Command[]) {
+		const counts = new Map<string, number>();
+		for (const c of commands) {
+			if (c.type.startsWith("page.") && c.type !== "page.modify") counts.set(c.type, (counts.get(c.type) ?? 0) + 1);
+		}
+		if (counts.size === 0) return;
+		const roomId = internals.socketIdToRoomId.get(adapter.socketId);
+		const summary = [...counts].map(([t, n]) => (n > 1 ? `${t} ×${n}` : t)).join(", ");
+		console.log(`Room ${roomId ? roomKey(roomId) : "?"}: ${adapter.user.n} sent ${summary}`);
+	}
+
 	function onConnection(ws: WebSocket, user: TokenPayload) {
 		const adapter = new NodeWebSocketAdapter(ws, compression, user);
 		adapters.set(adapter.socketId, adapter);
@@ -632,7 +660,11 @@ function start() {
 			ErrorHandler.handle(error, { source: "WebSocket.open" });
 		}
 
-		ws.on("message", async (data: RawData, isBinary: boolean) => {
+		ws.on("message", (data: RawData, isBinary: boolean) => {
+			adapter.incoming = adapter.incoming.then(() => handleIncoming(data, isBinary));
+		});
+
+		async function handleIncoming(data: RawData, isBinary: boolean): Promise<void> {
 			try {
 				const buf = Array.isArray(data) ? Buffer.concat(data) : Buffer.from(data as ArrayBuffer);
 				const payload: string | Uint8Array = isBinary ? new Uint8Array(buf) : buf.toString("utf8");
@@ -651,6 +683,7 @@ function start() {
 							return;
 						}
 					}
+					if (clientMsg.type === "command_batch") logPageCommands(adapter, clientMsg.commands);
 					await server.handleMessage(adapter, clientMsg);
 					if (clientMsg.type === "create_room") {
 						const roomId = internals.socketIdToRoomId.get(adapter.socketId);
@@ -660,7 +693,7 @@ function start() {
 			} catch (error) {
 				ErrorHandler.handle(error, { source: "WebSocket.message", socketId: adapter.socketId });
 			}
-		});
+		}
 
 		ws.on("close", async () => {
 			console.log(`Client disconnected: ${user.n}`);
