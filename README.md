@@ -29,6 +29,9 @@ The site and its PHP backend live in the repo **satisfactory-architect-site**.
   - CORS for `ALLOWED_ORIGINS`;
   - `GET /internal/rooms`, `POST /internal/rooms/<key>/close` – for the site's admin panel, header `X-Internal-Auth` =
     hex HMAC-SHA256("internal-api", COLLAB_SECRET); rooms are named by `key` = first 16 hex chars of sha256(room id), never by id.
+- **Chat** (added): own WebSocket messages `sa_chat {text}` / `sa_chat_history` are handled in `main.ts` and never reach upstream;
+  the last 100 messages per active room stay in memory only; max 8 messages per 10 s per connection, 500 characters.
+- `POST /internal/rooms/members {room_id}` – members, removed users and linked factory title (the site checks invitations with it).
 - The upstream welcome message lists every room id; that is turned off, because here a room id is the invite secret.
 - A new `app/app.mjs` is picked up automatically: the server checks its own file every 20 s and exits after a deploy, and `keepalive.sh` starts it again.
 

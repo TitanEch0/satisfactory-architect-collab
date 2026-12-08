@@ -316,6 +316,35 @@ function start() {
 	const roomMeta = new RoomMetaStore(join(dirname(DATABASE_PATH), "room-meta.sqlite"));
 	const adapters = new Map<string, NodeWebSocketAdapter>(); // socket id -> connection
 
+	// ------------------------------------------------------------------ chat (own messages "sa_chat", never reach upstream)
+	// kept in memory only while the room is active: the last CHAT_KEEP messages per room
+	interface ChatMessage { u: number; n: string; text: string; at: number }
+	const CHAT_KEEP = 100;
+	const chats = new Map<string, ChatMessage[]>();
+	const chatRate = new Map<string, number[]>(); // socket id -> send times (ms)
+
+	function handleChat(adapter: NodeWebSocketAdapter, msg: { type: string; text?: unknown }) {
+		const roomId = internals.socketIdToRoomId.get(adapter.socketId);
+		if (!roomId) return;
+		if (msg.type === "sa_chat_history") {
+			adapter.sendMessage({ type: "sa_chat_history", messages: chats.get(roomId) ?? [] } as unknown as ServerMessage);
+			return;
+		}
+		const text = typeof msg.text === "string" ? msg.text.replace(/[\u0000-\u0008\u000B-\u001F\u007F]/g, "").trim().slice(0, 500) : "";
+		if (!text) return;
+		const now = Date.now();
+		const times = (chatRate.get(adapter.socketId) ?? []).filter((t) => now - t < 10_000);
+		if (times.length >= 8) return; // max 8 messages per 10 s
+		times.push(now);
+		chatRate.set(adapter.socketId, times);
+		const message: ChatMessage = { u: adapter.user.u, n: adapter.user.n, text, at: Math.floor(now / 1000) };
+		const list = chats.get(roomId) ?? [];
+		list.push(message);
+		if (list.length > CHAT_KEEP) list.splice(0, list.length - CHAT_KEEP);
+		chats.set(roomId, list);
+		for (const a of roomAdapters(roomId)) a.sendMessage({ type: "sa_chat", message } as unknown as ServerMessage);
+	}
+
 	/** connections that are in the given room */
 	function roomAdapters(roomId: string): NodeWebSocketAdapter[] {
 		const out: NodeWebSocketAdapter[] = [];
@@ -331,6 +360,9 @@ function start() {
 		config.maxRoomsPerServer = limits.maxRooms;
 		for (const room of internals.rooms.values()) {
 			room.config.maxClients = limits.maxClients; // applies to the next join; nobody is removed
+		}
+		for (const roomId of chats.keys()) {
+			if (!internals.rooms.has(roomId)) chats.delete(roomId);
 		}
 	}
 
@@ -499,6 +531,19 @@ function start() {
 			});
 			return sendJson(res, 200, { rooms });
 		}
+		if (url.pathname === "/internal/rooms/members" && req.method === "POST") {
+			readBody(req).then((body) => {
+				const roomId = String(body.room_id ?? "");
+				const meta = roomMeta.get(roomId);
+				sendJson(res, 200, {
+					members: [...new Set(roomAdapters(roomId).map((a) => a.user.u))],
+					kicked: meta?.kicked ?? [],
+					closed: !!meta?.closed_at,
+					factory_title: meta?.factory_title ?? null,
+				});
+			});
+			return;
+		}
 		const m = url.pathname.match(/^\/internal\/rooms\/([a-f0-9]{16})\/close$/);
 		if (m && req.method === "POST") {
 			const roomId = [...internals.rooms.keys()].find((id) => roomKey(id) === m[1]);
@@ -577,6 +622,11 @@ function start() {
 				const payload: string | Uint8Array = isBinary ? new Uint8Array(buf) : buf.toString("utf8");
 				const msg = await adapter.middleware.processIncomingMessage(payload);
 				if (msg) {
+					const type = (msg as { type?: string }).type;
+					if (type === "sa_chat" || type === "sa_chat_history") {
+						handleChat(adapter, msg as { type: string; text?: unknown });
+						return;
+					}
 					const clientMsg = msg as ClientMessage;
 					if (clientMsg.type === "create_room" || clientMsg.type === "join_room") {
 						const denial = roomLimitDenial(adapter, clientMsg);
@@ -599,6 +649,7 @@ function start() {
 		ws.on("close", async () => {
 			console.log(`Client disconnected: ${user.n}`);
 			adapters.delete(adapter.socketId);
+			chatRate.delete(adapter.socketId);
 			try {
 				await server.handleDisconnection(adapter);
 			} catch (error) {
